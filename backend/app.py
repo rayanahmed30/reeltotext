@@ -11,6 +11,8 @@ Transcription providers, in order:
 Jobs are kept in memory; the frontend polls for progress. History lives in
 the visitor's browser (localStorage), so no database is needed.
 """
+import html as html_lib
+import json
 import os
 import re
 import shutil
@@ -21,6 +23,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -98,14 +101,15 @@ def run(cmd, timeout=600):
 
 def friendly_download_error(stderr: str) -> str:
     s = stderr.lower()
+    if any(k in s for k in ("not a bot", "429", "too many requests", "rate",
+                            "blocked", "captcha", "bot", "please wait")):
+        return ("The platform is blocking downloads from this server right now. "
+                "Please wait a bit, or download the video and use the Upload tab.")
     if any(k in s for k in ("private", "login", "log in", "sign in", "cookies", "age")):
         return ("This video looks private or login-only, so it can't be fetched from a link. "
                 "Download the video and use the Upload tab instead.")
     if any(k in s for k in ("not available", "unavailable", "removed", "404")):
         return "This video is unavailable or was removed. Check the link, or use the Upload tab."
-    if any(k in s for k in ("429", "too many requests", "rate", "blocked", "captcha", "bot")):
-        return ("The platform is blocking downloads from this server right now. "
-                "Please wait a bit, or download the video and use the Upload tab.")
     return ("Couldn't fetch this video from the link. It may be private or blocked — "
             "download the video and use the Upload tab instead.")
 
@@ -193,30 +197,471 @@ def transcribe_local(mp3: str, language: str | None, job_id: str):
     return " ".join(texts), segments, info.language
 
 
-def process(job_id: str, kind: str, payload: str, language: str | None, filename: str | None = None):
-    workdir = tempfile.mkdtemp(prefix="reeltotext-")
+# ---------------------------------------------------------------------------
+# Link fetching fallbacks.
+#
+# YouTube/Instagram/TikTok/Facebook all score datacenter IPs (Render etc.) as
+# bots: yt-dlp gets "Sign in to confirm you're not a bot" / login walls even
+# for public videos, and youtube-transcript-api gets RequestBlocked. No
+# player_client flag fixes an IP block. So for links we try, in order:
+#   YouTube: captions (transcript-api -> Invidious public instances ->
+#            yt-dlp subtitle-only) -> audio via Invidious adaptive formats
+#            -> yt-dlp with alternate player clients + browser impersonation.
+#   TikTok:  tikwm resolver -> yt-dlp impersonated.
+#   IG/FB:   yt-dlp impersonated -> IG embed-page scrape (IG only).
+# If everything is blocked we keep the honest "use Upload" error.
+# ---------------------------------------------------------------------------
+
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36")
+
+# Static Invidious instances known to expose the API (Dec 2026); discovery
+# via api.invidious.io adds more. Override with env INVIDIOUS_INSTANCES.
+INVIDIOUS_STATIC = [
+    "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.flokinet.to",
+    "https://yewtu.be",
+]
+_invidious_cache: dict = {"at": 0.0, "list": []}
+
+
+def http_get(url: str, timeout: float = 20, **kw):
+    return httpx.get(url, timeout=timeout, follow_redirects=True,
+                     headers={"User-Agent": BROWSER_UA, **kw.pop("headers", {})}, **kw)
+
+
+def platform_of(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    if "youtube" in host or "youtu.be" in host:
+        return "youtube"
+    if "instagram" in host:
+        return "instagram"
+    if "tiktok" in host:
+        return "tiktok"
+    if "facebook" in host or "fb." in host:
+        return "facebook"
+    return "other"
+
+
+def youtube_video_id(url: str) -> str | None:
+    p = urlparse(url)
+    if "youtu.be" in p.netloc:
+        vid = p.path.strip("/").split("/")[0]
+        return vid or None
+    qs = parse_qs(p.query)
+    if qs.get("v"):
+        return qs["v"][0]
+    m = re.search(r"/(?:shorts|live|embed|v)/([\w-]{6,})", p.path)
+    return m.group(1) if m else None
+
+
+def clean_caption_text(s: str) -> str:
+    s = re.sub(r"<[^>]+>", "", s)                 # VTT word-timing tags
+    s = html_lib.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def dedupe_segments(raw: list[dict]) -> list[dict]:
+    """Auto-captions roll: each cue repeats the previous line plus new words.
+    Collapse those into one growing segment; drop blanks/duplicates."""
+    out: list[dict] = []
+    acc_words: list[str] = []
+    for seg in raw:
+        text = clean_caption_text(seg.get("text") or "")
+        if not text or text in ("[Music]", "[Applause]"):
+            continue
+        start, end = float(seg["start"]), float(seg["end"])
+        if end <= start:
+            end = start + 0.5
+        words = text.split()
+        # Drop the longest prefix of this cue that repeats the tail of
+        # everything said so far (rolling auto-captions).
+        overlap = 0
+        for k in range(min(len(words), len(acc_words)), 1, -1):
+            if acc_words[-k:] == words[:k]:
+                overlap = k
+                break
+        new_words = words[overlap:]
+        if not new_words:
+            if out:
+                out[-1]["end"] = max(out[-1]["end"], round(end, 2))
+            continue
+        acc_words += new_words
+        out.append({"start": round(start, 2), "end": round(end, 2),
+                    "text": " ".join(new_words)})
+    return out
+
+
+def parse_vtt(vtt: str) -> list[dict]:
+    def ts(s: str) -> float:
+        parts = [float(x) for x in s.strip().replace(",", ".").split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0.0)
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+    raw = []
+    for block in re.split(r"\n\s*\n", vtt.replace("\r\n", "\n")):
+        lines = [ln for ln in block.split("\n") if ln.strip()]
+        cue = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+        if cue is None:
+            continue
+        m = re.match(r"([\d:.,]+)\s*-->\s*([\d:.,]+)", lines[cue])
+        if not m:
+            continue
+        raw.append({"start": ts(m.group(1)), "end": ts(m.group(2)),
+                    "text": " ".join(lines[cue + 1:])})
+    return dedupe_segments(raw)
+
+
+def pick_caption_track(tracks: list[dict], language: str | None) -> dict | None:
+    """tracks: dicts with language_code/lang, is_generated/auto, label, url."""
+    if not tracks:
+        return None
+
+    def code(t):
+        return (t.get("language_code") or t.get("languageCode") or t.get("lang") or "").lower()
+
+    def generated(t):
+        return bool(t.get("is_generated") or "auto" in (t.get("label") or "").lower())
+
+    prefs = []
+    if language:
+        prefs.append(language.lower())
+    prefs += ["en", "bn"]
+    for pref in prefs:
+        matches = [t for t in tracks if code(t) == pref or code(t).startswith(pref + "-")]
+        if matches:
+            return sorted(matches, key=generated)[0]   # manual before auto
+    return sorted(tracks, key=generated)[0]
+
+
+def captions_via_transcript_api(video_id: str, language: str | None):
+    from youtube_transcript_api import YouTubeTranscriptApi
+    api = YouTubeTranscriptApi()
+    tracks = [{"language_code": t.language_code, "is_generated": t.is_generated,
+               "label": t.language, "_t": t} for t in api.list(video_id)]
+    track = pick_caption_track(tracks, language)
+    if not track:
+        return None
+    fetched = track["_t"].fetch()
+    raw = [{"start": s.start, "end": s.start + s.duration, "text": s.text}
+           for s in fetched]
+    segments = dedupe_segments(raw)
+    if segments:
+        return segments, track["language_code"]
+    return None
+
+
+def invidious_instances() -> list[str]:
+    env = os.environ.get("INVIDIOUS_INSTANCES", "").strip()
+    if env:
+        return [u.strip().rstrip("/") for u in env.split(",") if u.strip()]
+    now = time.time()
+    if _invidious_cache["list"] and now - _invidious_cache["at"] < 600:
+        return _invidious_cache["list"]
+    found = []
     try:
-        set_job(job_id, status="working", stage="Fetching the video", percent=10)
-        if kind == "url":
-            out_tmpl = os.path.join(workdir, "media.%(ext)s")
-            extra = os.environ.get("YTDLP_EXTRA_ARGS", "").split()
-            r = run(["yt-dlp", "--no-playlist", "--max-filesize", f"{MAX_UPLOAD_MB}M",
+        r = http_get("https://api.invidious.io/instances.json?sort_by=health", timeout=10)
+        for _name, info in r.json():
+            uri = (info.get("uri") or "").rstrip("/")
+            if uri.startswith("https://") and info.get("api"):
+                found.append(uri)
+    except Exception:  # noqa: BLE001 - discovery is best-effort
+        pass
+    merged = list(dict.fromkeys(found + INVIDIOUS_STATIC))
+    _invidious_cache.update(at=now, list=merged)
+    return merged
+
+
+def invidious_video(video_id: str) -> tuple[str, dict] | None:
+    """First Invidious instance that returns real video JSON (not a bot page)."""
+    for base in invidious_instances():
+        try:
+            r = http_get(f"{base}/api/v1/videos/{video_id}", timeout=20)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            if isinstance(data, dict) and data.get("title"):
+                return base, data
+        except Exception:  # noqa: BLE001 - try next instance
+            continue
+    return None
+
+
+def captions_via_invidious(base: str, data: dict, language: str | None):
+    tracks = data.get("captions") or []
+    track = pick_caption_track(tracks, language)
+    if not track or not track.get("url"):
+        return None
+    url = track["url"]
+    if url.startswith("/"):
+        url = base + url
+    r = http_get(url, timeout=25)
+    if r.status_code != 200 or "WEBVTT" not in r.text[:200]:
+        return None
+    segments = parse_vtt(r.text)
+    if segments:
+        code = (track.get("language_code") or track.get("languageCode") or "en").lower()
+        return segments, code
+    return None
+
+
+def ytdlp_base_args() -> list[str]:
+    args = ["yt-dlp", "--no-playlist", "--no-warnings", "--sleep-requests", "1",
+            "--socket-timeout", "30", "--retries", "2"]
+    args += os.environ.get("YTDLP_EXTRA_ARGS", "").split()
+    return args
+
+
+def captions_via_ytdlp(url: str, workdir: str, language: str | None):
+    langs = f"{language}.*,en.*,bn.*" if language else "en.*,bn.*,.*"
+    for client in ("tv", "android_vr", "mweb", "ios"):
+        subdir = tempfile.mkdtemp(dir=workdir, prefix="subs-")
+        r = run([*ytdlp_base_args(), "--skip-download", "--write-subs",
+                 "--write-auto-subs", "--sub-langs", langs, "--sub-format", "vtt",
+                 "--extractor-args", f"youtube:player_client={client}",
+                 "-o", os.path.join(subdir, "cap.%(ext)s"), url], timeout=180)
+        vtts = [os.path.join(subdir, f) for f in os.listdir(subdir) if f.endswith(".vtt")]
+        # prefer requested/en/bn, manual over auto (auto files end .en.vtt too;
+        # yt-dlp names both cap.<lang>.vtt, so just take the best language)
+        def rank(path):
+            name = os.path.basename(path).lower()
+            for i, pref in enumerate([language, "en", "bn"]):
+                if pref and f".{pref}" in name:
+                    return i
+            return 9
+        for path in sorted(vtts, key=rank):
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                segments = parse_vtt(fh.read())
+            if segments:
+                m = re.search(r"\.([a-z]{2}(?:-[a-zA-Z]+)?)\.vtt$", path)
+                return segments, (m.group(1).lower() if m else language or "en")
+        if r.returncode == 0 and vtts:
+            break
+    return None
+
+
+def youtube_captions(url: str, video_id: str, workdir: str, language: str | None,
+                     inv: tuple[str, dict] | None):
+    """Return (segments, lang) or None. Each route is best-effort."""
+    try:
+        got = captions_via_transcript_api(video_id, language)
+        if got:
+            return got
+    except Exception:  # noqa: BLE001 - blocked/no captions: fall through
+        pass
+    if inv:
+        try:
+            got = captions_via_invidious(inv[0], inv[1], language)
+            if got:
+                return got
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return captions_via_ytdlp(url, workdir, language)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def download_file(url: str, dest: str, max_mb: int = MAX_UPLOAD_MB) -> bool:
+    try:
+        with httpx.stream("GET", url, timeout=300, follow_redirects=True,
+                          headers={"User-Agent": BROWSER_UA}) as resp:
+            if resp.status_code != 200:
+                return False
+            size = 0
+            with open(dest, "wb") as out:
+                for chunk in resp.iter_bytes(1024 * 256):
+                    size += len(chunk)
+                    if size > max_mb * 1024 * 1024:
+                        return False
+                    out.write(chunk)
+        return os.path.getsize(dest) > 10_000
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def audio_via_invidious(inv: tuple[str, dict], workdir: str) -> str | None:
+    _base, data = inv
+    audios = [f for f in data.get("adaptiveFormats") or []
+              if (f.get("type") or "").startswith("audio/") and f.get("url")]
+    if not audios:
+        return None
+    audios.sort(key=lambda f: int(f.get("bitrate") or 0))
+    # smallest adequate audio keeps Groq upload tiny; try a couple of formats
+    for fmt in audios[:3]:
+        dest = os.path.join(workdir, "media.invidious")
+        if download_file(fmt["url"], dest):
+            return dest
+    return None
+
+
+def media_via_tikwm(url: str, workdir: str, job_id: str) -> str | None:
+    try:
+        body = {}
+        for attempt in range(3):   # free API allows ~1 request/second
+            r = httpx.post("https://www.tikwm.com/api/",
+                           data={"url": url, "hd": "0"}, timeout=30,
+                           headers={"User-Agent": BROWSER_UA})
+            body = r.json()
+            if body.get("code") == 0:
+                break
+            time.sleep(2 + attempt)
+        data = body.get("data") or {}
+        play = data.get("play") or data.get("wmplay") or data.get("music")
+        if not play:
+            return None
+        author = (data.get("author") or {}).get("nickname")
+        set_job(job_id, title=data.get("title"), author=author,
+                thumbnail=data.get("cover"), duration=data.get("duration"))
+        dest = os.path.join(workdir, "media.tikwm")
+        return dest if download_file(play, dest) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def media_via_instagram_embed(url: str, workdir: str) -> str | None:
+    m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([\w-]+)", url)
+    if not m:
+        return None
+    try:
+        r = http_get(f"https://www.instagram.com/reel/{m.group(1)}/embed/captioned/",
+                     timeout=25)
+        found = re.search(r'"video_url":"([^"]+)"', r.text)
+        if not found:
+            return None
+        video_url = json.loads(f'"{found.group(1)}"')
+        dest = os.path.join(workdir, "media.igembed")
+        return dest if download_file(video_url, dest) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def oembed_metadata(url: str, job_id: str):
+    endpoints = {
+        "youtube": "https://www.youtube.com/oembed?format=json&url=",
+        "tiktok": "https://www.tiktok.com/oembed?url=",
+    }
+    ep = endpoints.get(platform_of(url))
+    if not ep:
+        return
+    try:
+        r = http_get(ep + quote(url, safe=""), timeout=15)
+        if r.status_code == 200:
+            d = r.json()
+            set_job(job_id, title=d.get("title"), author=d.get("author_name"),
+                    thumbnail=d.get("thumbnail_url"))
+    except Exception:  # noqa: BLE001 - metadata is decoration
+        pass
+
+
+def ytdlp_download(url: str, workdir: str, job_id: str) -> tuple[str | None, str]:
+    """Try yt-dlp with progressively different identities. Returns
+    (media_path, last_stderr)."""
+    platform = platform_of(url)
+    attempts: list[list[str]] = []
+    if platform == "youtube":
+        attempts = [
+            ["--extractor-args", "youtube:player_client=tv,android_vr,mweb"],
+            ["--extractor-args", "youtube:player_client=ios,web_safari",
+             "--impersonate", "chrome"],
+            ["--impersonate", "chrome"],
+            [],
+        ]
+    elif platform in ("instagram", "facebook", "tiktok"):
+        attempts = [["--impersonate", "chrome"], ["--impersonate", "safari"], []]
+    else:
+        attempts = [[], ["--impersonate", "chrome"]]
+
+    last_err = ""
+    for i, extra in enumerate(attempts):
+        subdir = tempfile.mkdtemp(dir=workdir, prefix=f"dl{i}-")
+        try:
+            r = run([*ytdlp_base_args(), "--max-filesize", f"{MAX_UPLOAD_MB}M",
                      "-f", "bestaudio/best", "--write-info-json", *extra,
-                     "-o", out_tmpl, payload], timeout=900)
-            media = next((os.path.join(workdir, f) for f in os.listdir(workdir)
-                          if f.startswith("media.") and not f.endswith(".info.json")), None)
-            info_file = next((os.path.join(workdir, f) for f in os.listdir(workdir)
-                              if f.endswith(".info.json")), None)
-            if info_file:
-                import json
+                     "-o", os.path.join(subdir, "media.%(ext)s"), url], timeout=420)
+        except subprocess.TimeoutExpired:
+            last_err = "timed out"
+            continue
+        last_err = r.stderr or last_err
+        media = next((os.path.join(subdir, f) for f in os.listdir(subdir)
+                      if f.startswith("media.") and not f.endswith(".info.json")), None)
+        info_file = next((os.path.join(subdir, f) for f in os.listdir(subdir)
+                          if f.endswith(".info.json")), None)
+        if info_file:
+            try:
                 with open(info_file) as fh:
                     info = json.load(fh)
                 set_job(job_id, title=info.get("title"),
                         author=info.get("uploader") or info.get("channel"),
                         thumbnail=info.get("thumbnail"), duration=info.get("duration"))
-            if r.returncode != 0 or not media:
-                raise RuntimeError(friendly_download_error(r.stderr or ""))
-            src = media
+            except Exception:  # noqa: BLE001
+                pass
+        if media and os.path.getsize(media) > 10_000:
+            return media, last_err
+    return None, last_err
+
+
+def process(job_id: str, kind: str, payload: str, language: str | None, filename: str | None = None):
+    workdir = tempfile.mkdtemp(prefix="reeltotext-")
+    try:
+        set_job(job_id, status="working", stage="Fetching the video", percent=10)
+        if kind == "url":
+            platform = platform_of(payload)
+            oembed_metadata(payload, job_id)
+            src = None
+            last_err = ""
+
+            if platform == "youtube":
+                video_id = youtube_video_id(payload)
+                inv = invidious_video(video_id) if video_id else None
+                if inv:
+                    _base, data = inv
+                    thumbs = data.get("videoThumbnails") or []
+                    set_job(job_id, title=data.get("title"), author=data.get("author"),
+                            thumbnail=(thumbs[0].get("url") if thumbs else None),
+                            duration=data.get("lengthSeconds"))
+                    if data.get("lengthSeconds") and \
+                            data["lengthSeconds"] > MAX_DURATION_SEC:
+                        raise RuntimeError(
+                            f"This video is {int(data['lengthSeconds'] // 60)} minutes "
+                            f"long. The free version handles up to "
+                            f"{MAX_DURATION_SEC // 60} minutes per video.")
+                # 1) Captions first: no media download, no Groq quota used.
+                if video_id:
+                    set_job(job_id, stage="Fetching captions", percent=25)
+                    got = youtube_captions(payload, video_id, workdir, language, inv)
+                    if got:
+                        segments, detected = got
+                        text = " ".join(s["text"] for s in segments)
+                        if text:
+                            duration = segments[-1]["end"] if segments else None
+                            set_job(job_id, status="done", stage="Done", percent=100,
+                                    text=text, segments=segments,
+                                    language=detected, duration=duration)
+                            return
+                # 2) Audio via Invidious adaptive formats (instance fetched
+                #    the signed URLs; googlevideo usually serves them).
+                if inv:
+                    set_job(job_id, stage="Fetching the video", percent=30)
+                    src = audio_via_invidious(inv, workdir)
+            elif platform == "tiktok":
+                src = media_via_tikwm(payload, workdir, job_id)
+            elif platform == "instagram":
+                src = media_via_instagram_embed(payload, workdir)
+
+            # 3) yt-dlp with alternate identities (works when the IP is not
+            #    fully blocked, and for most FB/TikTok/IG public posts).
+            if not src:
+                set_job(job_id, stage="Fetching the video", percent=30)
+                src, last_err = ytdlp_download(payload, workdir, job_id)
+            # 4) Last resort for IG: embed scrape after yt-dlp failed.
+            if not src and platform == "instagram":
+                src = media_via_instagram_embed(payload, workdir)
+            if not src:
+                raise RuntimeError(friendly_download_error(last_err))
         else:
             src = payload  # uploaded file already saved in its own temp dir
             set_job(job_id, title=filename)
