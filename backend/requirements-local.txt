@@ -1,0 +1,4 @@
+# Optional: only for self-hosting without a Groq key (e.g. Oracle Always Free VM).
+# Needs ~1-2GB RAM for the base model. Do NOT install on Render free (512MB).
+faster-whisper>=1.1
+av>=14,<16
